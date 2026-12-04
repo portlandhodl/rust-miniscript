@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod bare;
+pub mod mux;
 mod segwitv0;
 mod sh;
 mod sortedmulti;
@@ -39,10 +40,11 @@ mod tr;
 
 // Descriptor Exports
 pub use self::bare::{Bare, Pkh};
+pub use self::mux::{MuxKey, MuxLeaf, ShrincsPk};
 pub use self::segwitv0::{Wpkh, Wsh, WshInner};
 pub use self::sh::{Sh, ShInner};
 pub use self::sortedmulti::SortedMultiVec;
-pub use self::tr::{TapTree, Tr};
+pub use self::tr::{TapLeaf, TapTree, TapTreeLeafIter, Tr};
 
 pub mod checksum;
 mod key;
@@ -334,6 +336,24 @@ impl<Pk: MiniscriptKey> Descriptor<Pk> {
             Descriptor::Tr(ref tr) => tr.max_weight_to_satisfy()?,
         };
         Ok(weight)
+    }
+
+    /// Like [`Descriptor::max_weight_to_satisfy`], assuming that every SHRINCS signature in a
+    /// taproot leaf of version `0xc2`, including its optional sighash type byte, is at most
+    /// `shrincs_sig_size` bytes. Only taproot descriptors are affected.
+    ///
+    /// # Errors
+    /// When the descriptor is impossible to safisfy (ex: sh(OP_FALSE)).
+    pub fn max_weight_to_satisfy_with_shrincs_sig_size(
+        &self,
+        shrincs_sig_size: usize,
+    ) -> Result<Weight, Error> {
+        match *self {
+            Descriptor::Tr(ref tr) => {
+                tr.max_weight_to_satisfy_with_shrincs_sig_size(shrincs_sig_size)
+            }
+            _ => self.max_weight_to_satisfy(),
+        }
     }
 
     /// Computes an upper bound on the weight of a satisfying witness to the

@@ -269,6 +269,17 @@ impl<'psbt, Pk: MiniscriptKey + ToPublicKey> Satisfier<Pk> for PsbtInputSatisfie
             .copied()
     }
 
+    fn lookup_shrincs_sig(
+        &self,
+        pk: &crate::descriptor::ShrincsPk,
+        lh: &TapLeafHash,
+    ) -> Option<Vec<u8>> {
+        self.psbt.inputs[self.index]
+            .proprietary
+            .get(&pk.psbt_sig_key(lh))
+            .cloned()
+    }
+
     fn lookup_raw_pkh_pk(&self, pkh: &hash160::Hash) -> Option<bitcoin::PublicKey> {
         self.psbt.inputs[self.index]
             .bip32_derivation
@@ -1116,14 +1127,14 @@ fn update_item_with_descriptor_helper<F: PsbtFields>(
 
             let mut builder = taproot::TaprootBuilder::new();
 
-            for ((_depth_der, ms_derived), (depth, ms)) in
-                tr_derived.iter_scripts().zip(tr_xpk.iter_scripts())
+            for ((_depth_der, leaf_derived), (depth, leaf_xpk)) in
+                tr_derived.iter_leaves().zip(tr_xpk.iter_leaves())
             {
                 debug_assert_eq!(_depth_der, depth);
-                let leaf_script = (ms_derived.encode(), LeafVersion::TapScript);
+                let leaf_script = (leaf_derived.encode(), leaf_derived.leaf_version());
                 let tapleaf_hash = TapLeafHash::from_script(&leaf_script.0, leaf_script.1);
                 builder = builder
-                    .add_leaf(depth, leaf_script.0.clone())
+                    .add_leaf_with_ver(depth, leaf_script.0.clone(), leaf_script.1)
                     .expect("Computing spend data on a valid tree should always succeed");
                 if let Some(tap_scripts) = item.tap_scripts() {
                     let control_block = spend_info
@@ -1131,6 +1142,31 @@ fn update_item_with_descriptor_helper<F: PsbtFields>(
                         .expect("Control block must exist in script map for every known leaf");
                     tap_scripts.insert(control_block, leaf_script);
                 }
+
+                let (ms_derived, ms) = match (leaf_derived, leaf_xpk) {
+                    (
+                        descriptor::TapLeaf::Miniscript(ms_derived),
+                        descriptor::TapLeaf::Miniscript(ms),
+                    ) => (ms_derived, ms),
+                    (descriptor::TapLeaf::Mux(mux_derived), descriptor::TapLeaf::Mux(mux)) => {
+                        // Record the origin of the BIP 340 keys of a leaf of version 0xc2, but
+                        // not the leaf hash: signatures in such a leaf commit to a different
+                        // `key_version` than BIP 342 signatures, so a signer which does not know
+                        // the leaf version must not be led to sign for it.
+                        for (pk_derived, xpk) in mux_derived.iter_pk().zip(mux.iter_pk()) {
+                            let xpk_full_derivation_path = xpk
+                                .full_derivation_path()
+                                .ok_or(descriptor::ConversionError::MultiKey)?;
+                            item.tap_key_origins()
+                                .entry(pk_derived.to_x_only_pubkey())
+                                .or_insert_with(|| {
+                                    (vec![], (xpk.master_fingerprint(), xpk_full_derivation_path))
+                                });
+                        }
+                        continue;
+                    }
+                    _ => unreachable!("derivation preserves the tree structure"),
+                };
 
                 for (pk_pkh_derived, pk_pkh_xpk) in ms_derived.iter_pk().zip(ms.iter_pk()) {
                     let (xonly, xpk) = (pk_pkh_derived.to_x_only_pubkey(), pk_pkh_xpk);

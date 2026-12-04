@@ -13,6 +13,7 @@ use bitcoin::{opcodes, Address, Network, ScriptBuf, Weight};
 use sync::Arc;
 
 use super::checksum::{self, verify_checksum};
+use super::mux::{MuxLeaf, SHRINCS_MAX_SIGNATURE_SIZE};
 use crate::descriptor::DefiniteDescriptorKey;
 use crate::expression::{self, FromTree};
 use crate::miniscript::satisfy::{Placeholder, Satisfaction, SchnorrSigType, Witness};
@@ -46,6 +47,78 @@ pub enum TapTree<Pk: MiniscriptKey> {
     // in adding a LeafVersion with Leaf type here. All Miniscripts right now
     // are of Leafversion::default
     Leaf(Arc<Miniscript<Pk, Tap>>),
+    /// A taproot leaf of version `0xc2`, whose signature opcodes take keys flagged with a
+    /// signature scheme. See [`MuxLeaf`].
+    MuxLeaf(Arc<MuxLeaf<Pk>>),
+}
+
+/// A reference to a leaf of a [`TapTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapLeaf<'a, Pk: MiniscriptKey> {
+    /// A miniscript leaf, of leaf version `0xc0`.
+    Miniscript(&'a Miniscript<Pk, Tap>),
+    /// A leaf of version `0xc2`.
+    Mux(&'a MuxLeaf<Pk>),
+}
+
+impl<'a, Pk: MiniscriptKey> TapLeaf<'a, Pk> {
+    /// The leaf version.
+    pub fn leaf_version(&self) -> LeafVersion {
+        match self {
+            TapLeaf::Miniscript(..) => LeafVersion::TapScript,
+            TapLeaf::Mux(leaf) => leaf.leaf_version(),
+        }
+    }
+
+    /// The miniscript, if this is a miniscript leaf.
+    pub fn as_miniscript(&self) -> Option<&'a Miniscript<Pk, Tap>> {
+        match *self {
+            TapLeaf::Miniscript(ms) => Some(ms),
+            TapLeaf::Mux(..) => None,
+        }
+    }
+
+    /// The [`MuxLeaf`], if this is a leaf of version `0xc2`.
+    pub fn as_mux(&self) -> Option<&'a MuxLeaf<Pk>> {
+        match *self {
+            TapLeaf::Miniscript(..) => None,
+            TapLeaf::Mux(leaf) => Some(leaf),
+        }
+    }
+
+    /// The size in bytes of the leaf script.
+    pub fn script_size(&self) -> usize {
+        match self {
+            TapLeaf::Miniscript(ms) => ms.script_size(),
+            TapLeaf::Mux(leaf) => leaf.script_size(),
+        }
+    }
+
+    /// The maximum number of witness elements, and their maximum total size including length
+    /// prefixes, needed to satisfy the leaf script, assuming SHRINCS signatures are at most
+    /// `shrincs_sig_size` bytes. Returns `None` if the leaf cannot be satisfied.
+    fn max_satisfaction(&self, shrincs_sig_size: usize) -> Option<(usize, usize)> {
+        match self {
+            TapLeaf::Miniscript(ms) => Some((
+                ms.max_satisfaction_witness_elements().ok()?,
+                ms.max_satisfaction_size().ok()?,
+            )),
+            TapLeaf::Mux(leaf) => Some((
+                leaf.max_satisfaction_witness_elements(),
+                leaf.max_satisfaction_size(shrincs_sig_size),
+            )),
+        }
+    }
+}
+
+impl<'a, Pk: MiniscriptKey + ToPublicKey> TapLeaf<'a, Pk> {
+    /// Encodes the leaf script.
+    pub fn encode(&self) -> ScriptBuf {
+        match self {
+            TapLeaf::Miniscript(ms) => ms.encode(),
+            TapLeaf::Mux(leaf) => leaf.encode(),
+        }
+    }
 }
 
 /// A taproot descriptor
@@ -123,13 +196,22 @@ impl<Pk: MiniscriptKey> TapTree<Pk> {
     pub fn height(&self) -> usize {
         match *self {
             TapTree::Tree { left: _, right: _, height } => height,
-            TapTree::Leaf(..) => 0,
+            TapTree::Leaf(..) | TapTree::MuxLeaf(..) => 0,
         }
     }
 
     /// Iterates over all miniscripts in DFS walk order compatible with the
     /// PSBT requirements (BIP 371).
+    ///
+    /// Leaves of version `0xc2` are **not** miniscripts and are skipped: use
+    /// [`TapTree::iter_leaves`] to visit every leaf.
     pub fn iter(&self) -> TapTreeIter<'_, Pk> { TapTreeIter { stack: vec![(0, self)] } }
+
+    /// Iterates over all leaves, of any leaf version, in DFS walk order compatible with the
+    /// PSBT requirements (BIP 371).
+    pub fn iter_leaves(&self) -> TapTreeLeafIter<'_, Pk> {
+        TapTreeLeafIter { stack: vec![(0, self)] }
+    }
 
     // Helper function to translate keys
     fn translate_helper<T, Q, E>(&self, t: &mut T) -> Result<TapTree<Q>, TranslateErr<E>>
@@ -144,6 +226,7 @@ impl<Pk: MiniscriptKey> TapTree<Pk> {
                 height: *height,
             },
             TapTree::Leaf(ref ms) => TapTree::Leaf(Arc::new(ms.translate_pk(t)?)),
+            TapTree::MuxLeaf(ref leaf) => TapTree::MuxLeaf(Arc::new(leaf.translate_pk(t)?)),
         };
         Ok(frag)
     }
@@ -156,6 +239,7 @@ impl<Pk: MiniscriptKey> fmt::Display for TapTree<Pk> {
                 write!(f, "{{{},{}}}", *left, *right)
             }
             TapTree::Leaf(ref script) => write!(f, "{}", *script),
+            TapTree::MuxLeaf(ref leaf) => write!(f, "{}", *leaf),
         }
     }
 }
@@ -167,6 +251,7 @@ impl<Pk: MiniscriptKey> fmt::Debug for TapTree<Pk> {
                 write!(f, "{{{:?},{:?}}}", *left, *right)
             }
             TapTree::Leaf(ref script) => write!(f, "{:?}", *script),
+            TapTree::MuxLeaf(ref leaf) => write!(f, "{:?}", *leaf),
         }
     }
 }
@@ -194,13 +279,30 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
     #[deprecated(since = "11.0.0", note = "use tap_tree instead")]
     pub fn taptree(&self) -> &Option<TapTree<Pk>> { self.tap_tree() }
 
-    /// Iterate over all scripts in merkle tree. If there is no script path, the iterator
+    /// Iterate over all miniscripts in merkle tree. If there is no script path, the iterator
     /// yields [`None`]
+    ///
+    /// Leaves of version `0xc2` are **not** miniscripts and are skipped: use
+    /// [`Tr::iter_leaves`] to visit every leaf.
     pub fn iter_scripts(&self) -> TapTreeIter<'_, Pk> {
         match self.tree {
             Some(ref t) => t.iter(),
             None => TapTreeIter { stack: vec![] },
         }
+    }
+
+    /// Iterate over all leaves in merkle tree, of any leaf version. If there is no script path,
+    /// the iterator yields [`None`]
+    pub fn iter_leaves(&self) -> TapTreeLeafIter<'_, Pk> {
+        match self.tree {
+            Some(ref t) => t.iter_leaves(),
+            None => TapTreeLeafIter { stack: vec![] },
+        }
+    }
+
+    /// Whether the tree contains a leaf of version `0xc2`.
+    pub fn has_mux_leaf(&self) -> bool {
+        self.iter_leaves().any(|(_, leaf)| leaf.as_mux().is_some())
     }
 
     /// Compute the [`TaprootSpendInfo`] associated with this descriptor if spend data is `None`.
@@ -228,10 +330,9 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
             TaprootSpendInfo::new_key_spend(&secp, self.internal_key.to_x_only_pubkey(), None)
         } else {
             let mut builder = TaprootBuilder::new();
-            for (depth, ms) in self.iter_scripts() {
-                let script = ms.encode();
+            for (depth, leaf) in self.iter_leaves() {
                 builder = builder
-                    .add_leaf(depth, script)
+                    .add_leaf_with_ver(depth, leaf.encode(), leaf.leaf_version())
                     .expect("Computing spend data on a valid Tree should always succeed");
             }
             // Assert builder cannot error here because we have a well formed descriptor
@@ -247,8 +348,11 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
 
     /// Checks whether the descriptor is safe.
     pub fn sanity_check(&self) -> Result<(), Error> {
-        for (_depth, ms) in self.iter_scripts() {
-            ms.sanity_check()?;
+        for (_depth, leaf) in self.iter_leaves() {
+            match leaf {
+                TapLeaf::Miniscript(ms) => ms.sanity_check()?,
+                TapLeaf::Mux(leaf) => leaf.sanity_check()?,
+            }
         }
         Ok(())
     }
@@ -259,9 +363,25 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
     /// Assumes all Schnorr signatures are 66 bytes, including push opcode and
     /// sighash suffix.
     ///
+    /// SHRINCS signatures in leaves of version `0xc2` are assumed to have their maximum size, that
+    /// of a stateless signature with a sighash type byte. This overestimates the weight of a
+    /// stateful signature by up to 5 kWU: see [`Tr::max_weight_to_satisfy_with_shrincs_sig_size`].
+    ///
     /// # Errors
     /// When the descriptor is impossible to safisfy (ex: sh(OP_FALSE)).
     pub fn max_weight_to_satisfy(&self) -> Result<Weight, Error> {
+        self.max_weight_to_satisfy_with_shrincs_sig_size(SHRINCS_MAX_SIGNATURE_SIZE + 1)
+    }
+
+    /// Like [`Tr::max_weight_to_satisfy`], assuming that every SHRINCS signature, including its
+    /// optional sighash type byte, is at most `shrincs_sig_size` bytes.
+    ///
+    /// The caller is responsible for the assumption: a signer which has to fall back to
+    /// the stateless path produces `SHRINCS_MAX_SIGNATURE_SIZE` bytes.
+    pub fn max_weight_to_satisfy_with_shrincs_sig_size(
+        &self,
+        shrincs_sig_size: usize,
+    ) -> Result<Weight, Error> {
         let tree = match self.tap_tree() {
             None => {
                 // key spend path
@@ -277,11 +397,10 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
         };
 
         let wu = tree
-            .iter()
-            .filter_map(|(depth, ms)| {
-                let script_size = ms.script_size();
-                let max_sat_elems = ms.max_satisfaction_witness_elements().ok()?;
-                let max_sat_size = ms.max_satisfaction_size().ok()?;
+            .iter_leaves()
+            .filter_map(|(depth, leaf)| {
+                let script_size = leaf.script_size();
+                let (max_sat_elems, max_sat_size) = leaf.max_satisfaction(shrincs_sig_size)?;
                 let control_block_size = control_block_len(depth);
 
                 // stack varint difference (+1 for ctrl block, witness script already included)
@@ -327,11 +446,11 @@ impl<Pk: MiniscriptKey> Tr<Pk> {
             Some(tree) => tree,
         };
 
-        tree.iter()
-            .filter_map(|(depth, ms)| {
-                let script_size = ms.script_size();
-                let max_sat_elems = ms.max_satisfaction_witness_elements().ok()?;
-                let max_sat_size = ms.max_satisfaction_size().ok()?;
+        tree.iter_leaves()
+            .filter_map(|(depth, leaf)| {
+                let script_size = leaf.script_size();
+                let (max_sat_elems, max_sat_size) =
+                    leaf.max_satisfaction(SHRINCS_MAX_SIGNATURE_SIZE + 1)?;
                 let control_block_size = control_block_len(depth);
                 Some(
                     // scriptSig len byte
@@ -380,11 +499,7 @@ impl<Pk: MiniscriptKey + ToPublicKey> Tr<Pk> {
         let satisfaction = best_tap_spend(self, satisfier, false /* allow_mall */)
             .try_completing(satisfier)
             .expect("the same satisfier should manage to complete the template");
-        if let Witness::Stack(stack) = satisfaction.stack {
-            Ok((stack, ScriptBuf::new()))
-        } else {
-            Err(Error::CouldNotSatisfy)
-        }
+        self.pick_satisfaction(satisfaction, satisfier)
     }
 
     /// Returns satisfying, possibly malleable, witness and scriptSig with
@@ -400,16 +515,69 @@ impl<Pk: MiniscriptKey + ToPublicKey> Tr<Pk> {
         let satisfaction = best_tap_spend(self, satisfier, true /* allow_mall */)
             .try_completing(satisfier)
             .expect("the same satisfier should manage to complete the template");
-        if let Witness::Stack(stack) = satisfaction.stack {
-            Ok((stack, ScriptBuf::new()))
+        self.pick_satisfaction(satisfaction, satisfier)
+    }
+}
+
+impl<Pk: MiniscriptKey + ToPublicKey> Tr<Pk> {
+    /// Returns the smallest witness, including the leaf script and control block, which spends
+    /// through a leaf of version `0xc2` using the signatures `satisfier` has.
+    pub fn get_mux_satisfaction<S>(&self, satisfier: &S) -> Option<Vec<Vec<u8>>>
+    where
+        S: Satisfier<Pk>,
+    {
+        let spend_info = self.spend_info();
+        self.iter_leaves()
+            .filter_map(|(_depth, leaf)| {
+                let leaf = leaf.as_mux()?;
+                let mut wit = leaf.satisfy(satisfier)?;
+                let leaf_script = (leaf.encode(), leaf.leaf_version());
+                let control_block = spend_info
+                    .control_block(&leaf_script)
+                    .expect("Control block must exist in script map for every known leaf");
+                wit.push(leaf_script.0.into_bytes());
+                wit.push(control_block.serialize());
+                Some(wit)
+            })
+            .min_by_key(|wit| witness_size(wit))
+    }
+
+    // Chooses between the satisfaction found through the key path and miniscript leaves, and the
+    // best satisfaction through a leaf of version `0xc2`.
+    fn pick_satisfaction<S>(
+        &self,
+        satisfaction: Satisfaction<Vec<u8>>,
+        satisfier: &S,
+    ) -> Result<(Vec<Vec<u8>>, ScriptBuf), Error>
+    where
+        S: Satisfier<Pk>,
+    {
+        let stack = match satisfaction.stack {
+            Witness::Stack(stack) => Some(stack),
+            _ => None,
+        };
+        // A key spend is always the cheapest.
+        let key_spend = satisfier.lookup_tap_key_spend_sig().is_some();
+        let mux = if key_spend && stack.is_some() {
+            None
         } else {
-            Err(Error::CouldNotSatisfy)
+            self.get_mux_satisfaction(satisfier)
+        };
+        match (stack, mux) {
+            (Some(stack), Some(mux)) if witness_size(&mux) < witness_size(&stack) => {
+                Ok((mux, ScriptBuf::new()))
+            }
+            (Some(stack), _) => Ok((stack, ScriptBuf::new())),
+            (None, Some(mux)) => Ok((mux, ScriptBuf::new())),
+            (None, None) => Err(Error::CouldNotSatisfy),
         }
     }
 }
 
 impl Tr<DefiniteDescriptorKey> {
     /// Returns a plan if the provided assets are sufficient to produce a non-malleable satisfaction
+    ///
+    /// Leaves of version `0xc2` are not considered by plans.
     pub fn plan_satisfaction<P>(
         &self,
         provider: &P,
@@ -463,6 +631,35 @@ where
                     self.stack.push((depth + 1, left));
                 }
                 TapTree::Leaf(ref ms) => return Some((depth, ms)),
+                TapTree::MuxLeaf(..) => {}
+            }
+        }
+        None
+    }
+}
+
+/// Iterator over all leaves of a Taproot structure, of any leaf version.
+/// Yields a pair of (depth, leaf) in a depth first walk, in the same order as [`TapTreeIter`].
+#[derive(Debug, Clone)]
+pub struct TapTreeLeafIter<'a, Pk: MiniscriptKey> {
+    stack: Vec<(u8, &'a TapTree<Pk>)>,
+}
+
+impl<'a, Pk> Iterator for TapTreeLeafIter<'a, Pk>
+where
+    Pk: MiniscriptKey + 'a,
+{
+    type Item = (u8, TapLeaf<'a, Pk>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((depth, last)) = self.stack.pop() {
+            match *last {
+                TapTree::Tree { ref left, ref right, height: _ } => {
+                    self.stack.push((depth + 1, right));
+                    self.stack.push((depth + 1, left));
+                }
+                TapTree::Leaf(ref ms) => return Some((depth, TapLeaf::Miniscript(ms))),
+                TapTree::MuxLeaf(ref leaf) => return Some((depth, TapLeaf::Mux(leaf))),
             }
         }
         None
@@ -474,6 +671,11 @@ impl<Pk: FromStrKey> Tr<Pk> {
     // Helper function to parse taproot script path
     fn parse_tr_script_spend(tree: &expression::Tree,) -> Result<TapTree<Pk>, Error> {
         match tree {
+            expression::Tree { name, args }
+                if args.is_empty() && MuxLeaf::<Pk>::is_mux_str(name) =>
+            {
+                Ok(TapTree::MuxLeaf(Arc::new(MuxLeaf::from_str(name)?)))
+            }
             expression::Tree { name, args } if !name.is_empty() && args.is_empty() => {
                 let script = Miniscript::<Pk, Tap>::from_str(name)?;
                 Ok(TapTree::Leaf(Arc::new(script)))
@@ -620,6 +822,22 @@ impl<Pk: MiniscriptKey> Liftable<Pk> for TapTree<Pk> {
                     Threshold::or(Arc::new(lift_helper(left)?), Arc::new(lift_helper(right)?)),
                 )),
                 TapTree::Leaf(ref leaf) => leaf.lift(),
+                // The policy language has no atom for a key of another signature scheme, so a
+                // SHRINCS key is lifted as a trivially satisfied condition. This overstates who
+                // can spend rather than hiding a spending path.
+                TapTree::MuxLeaf(ref leaf) => {
+                    let keys = leaf
+                        .keys()
+                        .iter()
+                        .map(|key| match key {
+                            super::mux::MuxKey::Schnorr(pk) => Arc::new(Policy::Key(pk.clone())),
+                            super::mux::MuxKey::Shrincs(..) => Arc::new(Policy::Trivial),
+                        })
+                        .collect::<Vec<_>>();
+                    Threshold::new(leaf.k(), keys)
+                        .map(Policy::Thresh)
+                        .map_err(|e| Error::Unexpected(e.to_string()))
+                }
             }
         }
 
@@ -642,9 +860,10 @@ impl<Pk: MiniscriptKey> Liftable<Pk> for Tr<Pk> {
 
 impl<Pk: MiniscriptKey> ForEachKey<Pk> for Tr<Pk> {
     fn for_each_key<'a, F: FnMut(&'a Pk) -> bool>(&'a self, mut pred: F) -> bool {
-        let script_keys_res = self
-            .iter_scripts()
-            .all(|(_d, ms)| ms.for_each_key(&mut pred));
+        let script_keys_res = self.iter_leaves().all(|(_d, leaf)| match leaf {
+            TapLeaf::Miniscript(ms) => ms.for_each_key(&mut pred),
+            TapLeaf::Mux(leaf) => leaf.iter_pk().all(&mut pred),
+        });
         script_keys_res && pred(&self.internal_key)
     }
 }

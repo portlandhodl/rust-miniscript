@@ -65,8 +65,27 @@ fn construct_tap_witness(
         <PsbtInputSatisfier as Satisfier<XOnlyPublicKey>>::lookup_tap_control_block_map(sat)
     {
         for (control_block, (script, ver)) in block_map {
+            if *ver == crate::descriptor::mux::mux_leaf_version() {
+                // A leaf of version 0xc2: one of the two CHECKSIG multiplexer templates.
+                let leaf = match crate::descriptor::MuxLeaf::parse_script(script) {
+                    Some(leaf) => leaf,
+                    None => continue, // try another script
+                };
+                let mut wit = match leaf.satisfy(sat) {
+                    Some(wit) => wit,
+                    None => continue,
+                };
+                wit.push(script.to_bytes());
+                wit.push(control_block.serialize());
+                let wit_len = Some(witness_size(&wit));
+                if min_wit_len.is_none() || wit_len < min_wit_len {
+                    min_wit = Some(wit);
+                    min_wit_len = wit_len;
+                }
+                continue;
+            }
             if *ver != LeafVersion::TapScript {
-                // We don't know how to satisfy non default version scripts yet
+                // We don't know how to satisfy other non default version scripts yet
                 continue;
             }
             let ms = match Miniscript::<XOnlyPublicKey, Tap>::parse_with_ext(
@@ -323,6 +342,30 @@ pub fn interpreter_check<C: secp256k1::Verification>(
     Ok(())
 }
 
+// If `witness` is a script path spend through a leaf of version 0xc2, returns whether the leaf is
+// committed to by the output key in `spk`. Returns `None` for any other witness.
+fn mux_spend_commitment_check<C: secp256k1::Verification>(
+    secp: &Secp256k1<C>,
+    spk: &Script,
+    witness: &Witness,
+) -> Option<bool> {
+    let mut items: Vec<&[u8]> = witness.iter().collect();
+    // Drop the annex, if any.
+    if items.len() >= 2 && items.last()?.first() == Some(&bitcoin::taproot::TAPROOT_ANNEX_PREFIX) {
+        items.pop();
+    }
+    if items.len() < 2 {
+        return None;
+    }
+    let control_block = bitcoin::taproot::ControlBlock::decode(items[items.len() - 1]).ok()?;
+    if control_block.leaf_version != crate::descriptor::mux::mux_leaf_version() {
+        return None;
+    }
+    let script = Script::from_bytes(items[items.len() - 2]);
+    let output_key = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..]).ok()?;
+    Some(control_block.verify_taproot_commitment(secp, output_key, script))
+}
+
 // Run the miniscript interpreter on a single psbt input
 fn interpreter_inp_check<C: secp256k1::Verification, T: Borrow<TxOut>>(
     psbt: &Psbt,
@@ -333,6 +376,22 @@ fn interpreter_inp_check<C: secp256k1::Verification, T: Borrow<TxOut>>(
     script_sig: &Script,
 ) -> Result<(), Error> {
     let spk = get_scriptpubkey(psbt, index).map_err(|e| Error::InputError(e, index))?;
+
+    // The interpreter evaluates miniscripts, and a leaf of version 0xc2 is not one: its
+    // signatures use other schemes and another `key_version`. For such a spend only the taproot
+    // commitment is checked here; verifying the signatures is left to the caller.
+    if spk.is_p2tr() && script_sig.is_empty() {
+        if let Some(valid) = mux_spend_commitment_check(secp, &spk, witness) {
+            return if valid {
+                Ok(())
+            } else {
+                Err(Error::InputError(
+                    InputError::Interpreter(interpreter::Error::ControlBlockVerificationError),
+                    index,
+                ))
+            };
+        }
+    }
 
     // Now look at all the satisfied constraints. If everything is filled in
     // corrected, there should be no errors
