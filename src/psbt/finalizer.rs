@@ -367,6 +367,66 @@ fn mux_spend_commitment_check<C: secp256k1::Verification>(
 }
 
 // Run the miniscript interpreter on a single psbt input
+// On input spk, the P2MR leaf scripts of the PSBT input and the signatures of the satisfier, find
+// the smallest witness which spends the output.
+fn construct_mr_witness(
+    spk: &Script,
+    input: &bitcoin::psbt::Input,
+    sat: &PsbtInputSatisfier,
+) -> Result<Vec<Vec<u8>>, InputError> {
+    use crate::descriptor::mr;
+
+    let mut min_wit: Option<Vec<Vec<u8>>> = None;
+    for (key, script) in &input.proprietary {
+        if key.prefix != mr::PSBT_P2MR_PREFIX || key.subtype != mr::PSBT_P2MR_LEAF_SCRIPT_SUBTYPE {
+            continue;
+        }
+        let script = Script::from_bytes(script);
+        let version = match mr::verify_p2mr_commitment(spk, script, &key.key) {
+            Some((version, _)) => version,
+            None => continue,
+        };
+        let leaf = match mr::MrLeaf::parse_script(script, version) {
+            Some(leaf) => leaf,
+            None => continue,
+        };
+        let mut wit = match leaf.satisfy::<bitcoin::PublicKey, _>(sat) {
+            Some(wit) => wit,
+            None => continue,
+        };
+        wit.push(script.to_bytes());
+        wit.push(key.key.clone());
+        if min_wit
+            .as_ref()
+            .map_or(true, |min| witness_size(&wit) < witness_size(min))
+        {
+            min_wit = Some(wit);
+        }
+    }
+    min_wit.ok_or(InputError::CouldNotSatisfyTr)
+}
+
+// If `witness` spends the P2MR output `spk`, returns whether its script is a leaf of the output.
+// Returns `None` for any other output.
+fn mr_spend_commitment_check(spk: &Script, witness: &Witness) -> Option<bool> {
+    if !crate::descriptor::mr::is_p2mr(spk) {
+        return None;
+    }
+    let mut items: Vec<&[u8]> = witness.iter().collect();
+    // Drop the annex, if any.
+    if items.len() >= 3 && items.last()?.first() == Some(&bitcoin::taproot::TAPROOT_ANNEX_PREFIX) {
+        items.pop();
+    }
+    if items.len() < 2 {
+        return Some(false);
+    }
+    let script = Script::from_bytes(items[items.len() - 2]);
+    Some(
+        crate::descriptor::mr::verify_p2mr_commitment(spk, script, items[items.len() - 1])
+            .is_some(),
+    )
+}
+
 fn interpreter_inp_check<C: secp256k1::Verification, T: Borrow<TxOut>>(
     psbt: &Psbt,
     secp: &Secp256k1<C>,
@@ -380,6 +440,19 @@ fn interpreter_inp_check<C: secp256k1::Verification, T: Borrow<TxOut>>(
     // The interpreter evaluates miniscripts, and a leaf of version 0xc2 is not one: its
     // signatures use other schemes and another `key_version`. For such a spend only the taproot
     // commitment is checked here; verifying the signatures is left to the caller.
+    // The same goes for a P2MR output, whose keys are not secp256k1 keys at all.
+    if script_sig.is_empty() {
+        if let Some(valid) = mr_spend_commitment_check(&spk, witness) {
+            return if valid {
+                Ok(())
+            } else {
+                Err(Error::InputError(
+                    InputError::Interpreter(interpreter::Error::ControlBlockVerificationError),
+                    index,
+                ))
+            };
+        }
+    }
     if spk.is_p2tr() && script_sig.is_empty() {
         if let Some(valid) = mux_spend_commitment_check(secp, &spk, witness) {
             return if valid {
@@ -462,7 +535,11 @@ fn finalize_input_helper<C: secp256k1::Verification>(
         let spk = get_scriptpubkey(psbt, index).map_err(|e| Error::InputError(e, index))?;
         let sat = PsbtInputSatisfier::new(psbt, index);
 
-        if spk.is_p2tr() {
+        if crate::descriptor::mr::is_p2mr(&spk) {
+            let wit = construct_mr_witness(&spk, &psbt.inputs[index], &sat)
+                .map_err(|e| Error::InputError(e, index))?;
+            (wit, ScriptBuf::new())
+        } else if spk.is_p2tr() {
             // Deal with tr case separately, unfortunately we cannot infer the full descriptor for Tr
             let wit = construct_tap_witness(&spk, &sat, allow_mall)
                 .map_err(|e| Error::InputError(e, index))?;

@@ -280,6 +280,13 @@ impl<'psbt, Pk: MiniscriptKey + ToPublicKey> Satisfier<Pk> for PsbtInputSatisfie
             .cloned()
     }
 
+    fn lookup_mr_sig(&self, key: &crate::descriptor::MrKey, lh: &TapLeafHash) -> Option<Vec<u8>> {
+        self.psbt.inputs[self.index]
+            .proprietary
+            .get(&key.psbt_sig_key(lh))
+            .cloned()
+    }
+
     fn lookup_raw_pkh_pk(&self, pkh: &hash160::Hash) -> Option<bitcoin::PublicKey> {
         self.psbt.inputs[self.index]
             .bip32_derivation
@@ -1240,6 +1247,17 @@ fn update_item_with_descriptor_helper<F: PsbtFields>(
             },
             Descriptor::Wsh(wsh) => *item.witness_script() = Some(wsh.inner_script()),
             Descriptor::Tr(_) => unreachable!("Tr is dealt with separately"),
+            Descriptor::Mr(mr) => {
+                // Only inputs have the fields of a spend.
+                if item.tap_scripts().is_some() {
+                    for info in mr.leaves() {
+                        item.proprietary().insert(
+                            descriptor::mr::psbt_leaf_script_key(&info.control_block),
+                            info.script.into_bytes(),
+                        );
+                    }
+                }
+            }
         }
 
         derived
