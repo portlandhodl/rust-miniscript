@@ -639,7 +639,8 @@ where
 }
 
 /// Iterator over all leaves of a Taproot structure, of any leaf version.
-/// Yields a pair of (depth, leaf) in a depth first walk, in the same order as [`TapTreeIter`].
+/// Yields a pair of (depth, leaf) in a depth first walk, in the same order as the miniscript-only
+/// iterator returned by [`TapTree::iter`].
 #[derive(Debug, Clone)]
 pub struct TapTreeLeafIter<'a, Pk: MiniscriptKey> {
     stack: Vec<(u8, &'a TapTree<Pk>)>,
