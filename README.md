@@ -33,6 +33,51 @@ coins in a given Bitcoin transaction
 More information can be found in [the documentation](https://docs.rs/miniscript)
 or in [the `examples/` directory](https://github.com/rust-bitcoin/rust-miniscript/tree/master/examples)
 
+## Pay-to-Merkle-Root with SHRINCS and P-521 (experimental fork)
+
+This branch (`p2mr`, on top of the `shrincs` branch described below) adds the `mr()` descriptor:
+a Pay-to-Merkle-Root output ([BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki),
+witness version 2) as the prototype node of
+[portlandhodl/bitcoin](https://github.com/portlandhodl/bitcoin/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md)
+enforces it on its test network. The output is the Merkle root of a script tree: no internal key,
+no key path, and no secp256k1.
+
+```text
+mr({pk_mr(shrincs(8f2a...)),pk_mr(p521(0044...))})          SHRINCS, or P-521 while it holds
+mr({pk_mr(hybrid(8f2a...,0044...)),pk_mr(p521(0044...))})   SHRINCS and P-521 together, or P-521
+```
+
+| Fragment | Script |
+|:--|:--|
+| `pk_mr(KEY)` | `<KEY> OP_CHECKSIG` |
+| `multi_mr(k,KEY_1,...,KEY_n)` | `<KEY_1> OP_CHECKSIG <KEY_2> OP_CHECKSIGADD ... <KEY_n> OP_CHECKSIGADD <k> OP_NUMEQUAL` |
+
+| Key | Leaf version | Bytes in script |
+|:--|:--|:--|
+| `shrincs(<96 hex>)` | PQC, `0xc2` | `0x01`, the 48-byte SHRINCS key |
+| `hybrid(<96 hex>,<132 hex>)` | PQC, `0xc2` | `0x03`, the SHRINCS key, the 66-byte P-521 key |
+| `p521(<132 hex>)` | ECC, `0xc4` | the 66-byte x-only P-521 key |
+
+What to know when using it:
+
+* **A tree of a single leaf is spendable by anyone** under BIP 360, so `mr()` takes two leaves or
+  more. To make an output of one script, use the script twice.
+* The keys of a leaf decide its leaf version, and one leaf cannot mix the two.
+* None of these keys can be derived from an extended public key: an `mr()` descriptor has no
+  wildcard and describes exactly one script.
+* This library does not sign or verify. A `Satisfier` supplies signatures through
+  `lookup_mr_sig`. BIP 371 has no field for a control block without an internal key, so for a PSBT
+  the leaves and signatures are proprietary input fields with prefix `p2mr`: subtype `0x00` maps a
+  control block to its leaf script (`update_with_descriptor` writes these), subtype `0x01` maps
+  `pubkey as pushed || leaf hash` to a signature as it goes in the witness.
+* A signature of the PQC leaf version always ends in a sighash type byte.
+* `mr()` descriptors have no plans (`Descriptor::plan`), and lift to a policy of trivially
+  satisfied conditions.
+
+**Do not use this with real funds.** Only test networks running that node enforce these rules;
+everywhere else a witness program of version 2 is spendable by anyone. See the `descriptor::mr`
+module documentation.
+
 ## SHRINCS and tapscript leaf version `0xc2` (experimental fork)
 
 This branch (`shrincs`, based on the 12.x release line) adds descriptor support for the draft

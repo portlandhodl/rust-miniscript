@@ -240,6 +240,7 @@ pub fn test_desc_satisfy(
                     miniscript::descriptor::WshInner::Ms(ref ms) => find_sks_ms(ms, testdata),
                 },
                 Descriptor::Tr(_tr) => unreachable!("Tr checked earlier"),
+                Descriptor::Mr(_mr) => unreachable!("the tests have no Mr descriptors"),
             };
             let msg = psbt
                 .sighash_msg(0, &mut sighash_cache, None)
