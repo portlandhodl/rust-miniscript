@@ -296,7 +296,9 @@ impl Plan {
                     })
                     .into_script(),
             ),
-            DescriptorType::Wpkh | DescriptorType::Tr => (stack, ScriptBuf::new()),
+            DescriptorType::Wpkh | DescriptorType::Tr | DescriptorType::Mr => {
+                (stack, ScriptBuf::new())
+            }
             DescriptorType::ShWpkh => (stack, self.descriptor.unsigned_script_sig()),
             DescriptorType::Wsh
             | DescriptorType::WshSortedMulti
@@ -426,6 +428,7 @@ impl Plan {
                 },
                 Descriptor::Wsh(wsh) => input.witness_script = Some(wsh.inner_script()),
                 Descriptor::Tr(_) => unreachable!("Tr is dealt with separately"),
+                Descriptor::Mr(_) => unreachable!("there are no plans for Mr descriptors"),
             }
         }
     }
