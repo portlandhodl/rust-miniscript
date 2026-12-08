@@ -39,10 +39,11 @@ use bitcoin::script::{self, Instruction, PushBytesBuf};
 use bitcoin::taproot::{LeafVersion, TapLeafHash};
 use bitcoin::{Script, ScriptBuf, XOnlyPublicKey};
 
-use crate::expression;
 use crate::prelude::*;
 use crate::util::varint_len;
-use crate::{Error, FromStrKey, MiniscriptKey, Satisfier, ToPublicKey, TranslateErr, Translator};
+use crate::{
+    expression, Error, FromStrKey, MiniscriptKey, Satisfier, ToPublicKey, TranslateErr, Translator,
+};
 
 /// The consensus value of the tapscript leaf version whose signature opcodes take flagged keys.
 pub const TAPROOT_LEAF_MUX: u8 = 0xc2;
@@ -82,9 +83,7 @@ pub struct ShrincsPk([u8; SHRINCS_PUBLIC_KEY_SIZE]);
 
 impl ShrincsPk {
     /// Wraps a serialized SHRINCS public key.
-    pub const fn from_bytes(bytes: [u8; SHRINCS_PUBLIC_KEY_SIZE]) -> Self {
-        ShrincsPk(bytes)
-    }
+    pub const fn from_bytes(bytes: [u8; SHRINCS_PUBLIC_KEY_SIZE]) -> Self { ShrincsPk(bytes) }
 
     /// Parses a SHRINCS public key from a slice of exactly 48 bytes.
     pub fn from_slice(bytes: &[u8]) -> Option<Self> {
@@ -97,14 +96,10 @@ impl ShrincsPk {
     }
 
     /// The serialized public key.
-    pub const fn to_bytes(self) -> [u8; SHRINCS_PUBLIC_KEY_SIZE] {
-        self.0
-    }
+    pub const fn to_bytes(self) -> [u8; SHRINCS_PUBLIC_KEY_SIZE] { self.0 }
 
     /// The serialized public key.
-    pub const fn as_bytes(&self) -> &[u8; SHRINCS_PUBLIC_KEY_SIZE] {
-        &self.0
-    }
+    pub const fn as_bytes(&self) -> &[u8; SHRINCS_PUBLIC_KEY_SIZE] { &self.0 }
 
     /// The PSBT proprietary key under which a signature by this key for `leaf_hash` is stored.
     pub fn psbt_sig_key(&self, leaf_hash: &TapLeafHash) -> bitcoin::psbt::raw::ProprietaryKey {
@@ -130,9 +125,7 @@ impl fmt::Display for ShrincsPk {
 }
 
 impl fmt::Debug for ShrincsPk {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) }
 }
 
 impl FromStr for ShrincsPk {
@@ -262,9 +255,7 @@ pub struct MuxLeaf<Pk: MiniscriptKey> {
 
 impl<Pk: MiniscriptKey> MuxLeaf<Pk> {
     /// A `pk_mux(KEY)` leaf: `<KEY> OP_CHECKSIG`.
-    pub fn single(key: MuxKey<Pk>) -> Self {
-        MuxLeaf { k: None, keys: vec![key] }
-    }
+    pub fn single(key: MuxKey<Pk>) -> Self { MuxLeaf { k: None, keys: vec![key] } }
 
     /// A `multi_mux(k,KEY_1,...,KEY_n)` leaf.
     ///
@@ -286,19 +277,13 @@ impl<Pk: MiniscriptKey> MuxLeaf<Pk> {
     }
 
     /// The number of signatures required.
-    pub fn k(&self) -> usize {
-        self.k.unwrap_or(1)
-    }
+    pub fn k(&self) -> usize { self.k.unwrap_or(1) }
 
     /// The keys, in script order.
-    pub fn keys(&self) -> &[MuxKey<Pk>] {
-        &self.keys
-    }
+    pub fn keys(&self) -> &[MuxKey<Pk>] { &self.keys }
 
     /// Whether this is a `pk_mux` leaf, as opposed to a `multi_mux` leaf.
-    pub fn is_single(&self) -> bool {
-        self.k.is_none()
-    }
+    pub fn is_single(&self) -> bool { self.k.is_none() }
 
     /// Iterates over the BIP 340 keys, in script order.
     pub fn iter_pk(&self) -> impl Iterator<Item = &Pk> {
@@ -317,9 +302,7 @@ impl<Pk: MiniscriptKey> MuxLeaf<Pk> {
     }
 
     /// The leaf version of this leaf, `0xc2`.
-    pub fn leaf_version(&self) -> LeafVersion {
-        mux_leaf_version()
-    }
+    pub fn leaf_version(&self) -> LeafVersion { mux_leaf_version() }
 
     /// The size in bytes of the leaf script.
     pub fn script_size(&self) -> usize {
@@ -332,9 +315,7 @@ impl<Pk: MiniscriptKey> MuxLeaf<Pk> {
     }
 
     /// The number of witness stack elements consumed by the script: one per key.
-    pub fn max_satisfaction_witness_elements(&self) -> usize {
-        self.keys.len()
-    }
+    pub fn max_satisfaction_witness_elements(&self) -> usize { self.keys.len() }
 
     /// The maximum size in bytes of the witness items satisfying the script, including their
     /// length prefixes, assuming SHRINCS signatures (with their optional sighash type byte) are
@@ -596,13 +577,9 @@ mod tests {
     const K2: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
     const NUMS: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-    fn shrincs(tag: u8) -> String {
-        format!("{:02x}", tag).repeat(48)
-    }
+    fn shrincs(tag: u8) -> String { format!("{:02x}", tag).repeat(48) }
 
-    fn xonly(s: &str) -> XOnlyPublicKey {
-        XOnlyPublicKey::from_str(s).unwrap()
-    }
+    fn xonly(s: &str) -> XOnlyPublicKey { XOnlyPublicKey::from_str(s).unwrap() }
 
     #[test]
     fn leaf_string_round_trip_and_script() {
